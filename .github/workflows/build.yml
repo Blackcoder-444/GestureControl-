@@ -1,0 +1,101 @@
+package com.example.gesturecontrol
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.provider.Settings
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+
+class MainActivity : ComponentActivity() {
+
+    private lateinit var status: TextView
+
+    private val permissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+            if (result[Manifest.permission.CAMERA] == true || cameraGranted()) {
+                startGestureService()
+            } else {
+                Toast.makeText(this, "Camera permission is required", Toast.LENGTH_LONG).show()
+            }
+        }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val pad = (20 * resources.displayMetrics.density).toInt()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad, pad, pad)
+        }
+
+        status = TextView(this).apply { textSize = 16f }
+
+        fun button(label: String, onClick: () -> Unit) = Button(this).apply {
+            text = label
+            setOnClickListener { onClick() }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        root.addView(TextView(this).apply { text = "Gesture Control"; textSize = 26f })
+        root.addView(status)
+        root.addView(button("1. Enable accessibility") {
+            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        })
+        root.addView(button("2. Start gesture control") { requestPermissionsAndStart() })
+        root.addView(button("Stop") {
+            stopService(Intent(this, GestureCameraService::class.java))
+        })
+        root.addView(TextView(this).apply {
+            textSize = 15f
+            setPadding(0, pad, 0, 0)
+            text = """
+                Point: move cursor
+                Pinch: tap
+                Thumb up (hold): scroll up
+                Thumb down (hold): scroll down
+                Fist (hold): back
+                Open palm (hold): home
+                "I love you" sign (hold): recent apps
+            """.trimIndent()
+        })
+
+        setContentView(ScrollView(this).apply { addView(root) })
+    }
+
+    override fun onResume() {
+        super.onResume()
+        status.text = if (GestureAccessibilityService.instance != null)
+            "Accessibility: ON" else "Accessibility: OFF (do step 1)"
+    }
+
+    private fun cameraGranted() =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun requestPermissionsAndStart() {
+        if (GestureAccessibilityService.instance == null) {
+            Toast.makeText(this, "Enable accessibility first (step 1)", Toast.LENGTH_LONG).show()
+            return
+        }
+        val perms = mutableListOf(Manifest.permission.CAMERA)
+        if (Build.VERSION.SDK_INT >= 33) perms += Manifest.permission.POST_NOTIFICATIONS
+        permissionLauncher.launch(perms.toTypedArray())
+    }
+
+    private fun startGestureService() {
+        ContextCompat.startForegroundService(this, Intent(this, GestureCameraService::class.java))
+        Toast.makeText(this, "Running. Point your hand at the front camera.", Toast.LENGTH_SHORT).show()
+    }
+}
