@@ -1,0 +1,213 @@
+package com.example.gesturecontrol
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.content.pm.ServiceInfo
+import android.graphics.Bitmap
+import android.graphics.Matrix
+import android.os.Build
+import android.os.SystemClock
+import android.util.Log
+import android.util.Size
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.LifecycleService
+import com.google.mediapipe.framework.image.BitmapImageBuilder
+import com.google.mediapipe.framework.image.MPImage
+import com.google.mediapipe.tasks.components.containers.NormalizedLandmark
+import com.google.mediapipe.tasks.core.BaseOptions
+import com.google.mediapipe.tasks.vision.core.RunningMode
+import com.google.mediapipe.tasks.vision.gesturerecognizer.GestureRecognizer
+import com.google.mediapipe.tasks.vision.gesturerecognizer.GestureRecognizerResult
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import kotlin.math.hypot
+
+class GestureCameraService : LifecycleService() {
+
+    private class Rule(
+        val holdMs: Long,
+        val repeatMs: Long?,
+        val run: (GestureAccessibilityService) -> Unit
+    )
+
+    // Gesture name (from MediaPipe) -> what to do. Edit freely.
+    private val rules: Map<String, Rule> = mapOf(
+        "Thumb_Up" to Rule(250, 700) { it.scroll(up = true) },
+        "Thumb_Down" to Rule(250, 700) { it.scroll(up = false) },
+        "Closed_Fist" to Rule(600, null) { it.back() },
+        "Open_Palm" to Rule(1000, null) { it.home() },
+        "ILoveYou" to Rule(800, null) { it.recents() }
+    )
+
+    private lateinit var executor: ExecutorService
+    private var recognizer: GestureRecognizer? = null
+
+    // cursor state (normalized 0..1 screen coordinates)
+    private var curX = 0.5f
+    private var curY = 0.5f
+
+    // pinch state
+    private var wasPinching = false
+    private var lastTapAt = 0L
+
+    // gesture hold state
+    private var currentGesture: String? = null
+    private var gestureSince = 0L
+    private var lastFired = 0L
+
+    override fun onCreate() {
+        super.onCreate()
+        startAsForeground()
+        executor = Executors.newSingleThreadExecutor()
+        setupRecognizer()
+        startCamera()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        GestureAccessibilityService.instance?.hideCursor()
+        recognizer?.close()
+        executor.shutdown()
+    }
+
+    // ---------- setup ----------
+
+    private fun startAsForeground() {
+        val channelId = "gesture_control"
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(
+            NotificationChannel(channelId, "Gesture control", NotificationManager.IMPORTANCE_LOW)
+        )
+        val notification: Notification = NotificationCompat.Builder(this, channelId)
+            .setContentTitle("Gesture control is running")
+            .setContentText("The front camera is watching for hand gestures")
+            .setSmallIcon(android.R.drawable.ic_menu_camera)
+            .setOngoing(true)
+            .build()
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+        } else {
+            startForeground(1, notification)
+        }
+    }
+
+    private fun setupRecognizer() {
+        val base = BaseOptions.builder().setModelAssetPath("gesture_recognizer.task").build()
+        val options = GestureRecognizer.GestureRecognizerOptions.builder()
+            .setBaseOptions(base)
+            .setRunningMode(RunningMode.LIVE_STREAM)
+            .setNumHands(1)
+            .setResultListener(this::onResult)
+            .setErrorListener { e -> Log.e(TAG, "Recognizer error", e) }
+            .build()
+        recognizer = GestureRecognizer.createFromOptions(this, options)
+    }
+
+    private fun startCamera() {
+        val future = ProcessCameraProvider.getInstance(this)
+        future.addListener({
+            val provider = future.get()
+            val analysis = ImageAnalysis.Builder()
+                .setTargetResolution(Size(640, 480))
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                .build()
+            analysis.setAnalyzer(executor, ::analyze)
+            provider.unbindAll()
+            provider.bindToLifecycle(this, CameraSelector.DEFAULT_FRONT_CAMERA, analysis)
+        }, ContextCompat.getMainExecutor(this))
+    }
+
+    // ---------- per-frame ----------
+
+    private fun analyze(proxy: ImageProxy) {
+        val rotation = proxy.imageInfo.rotationDegrees.toFloat()
+        val raw = Bitmap.createBitmap(proxy.width, proxy.height, Bitmap.Config.ARGB_8888)
+        proxy.use { raw.copyPixelsFromBuffer(it.planes[0].buffer) }
+
+        // Rotate upright and mirror (front camera) so moving your hand right moves the cursor right.
+        val m = Matrix().apply {
+            postRotate(rotation)
+            postScale(-1f, 1f)
+        }
+        val frame = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
+        recognizer?.recognizeAsync(BitmapImageBuilder(frame).build(), SystemClock.uptimeMillis())
+    }
+
+    private fun onResult(result: GestureRecognizerResult, input: MPImage) {
+        val svc = GestureAccessibilityService.instance ?: return
+        val landmarks = result.landmarks().firstOrNull()
+        val gesture = result.gestures().firstOrNull()?.firstOrNull()?.categoryName()
+
+        if (landmarks == null) {
+            currentGesture = null
+            wasPinching = false
+            svc.hideCursor()
+            return
+        }
+
+        val now = SystemClock.uptimeMillis()
+        val w = svc.screenW.toFloat()
+        val h = svc.screenH.toFloat()
+
+        // Pinch = tap. Cursor freezes while pinching so the tap lands where you aimed.
+        if (isPinching(landmarks)) {
+            if (!wasPinching && now - lastTapAt > 500) {
+                svc.tap(curX * w, curY * h)
+                lastTapAt = now
+            }
+            wasPinching = true
+            return
+        }
+        wasPinching = false
+
+        // Cursor follows the index fingertip. Use the middle 70% of the camera view
+        // so you can reach screen edges without stretching.
+        val tip = landmarks[8]
+        val targetX = ((tip.x() - 0.15f) / 0.70f).coerceIn(0f, 1f)
+        val targetY = ((tip.y() - 0.15f) / 0.70f).coerceIn(0f, 1f)
+        curX += (targetX - curX) * 0.35f
+        curY += (targetY - curY) * 0.35f
+        svc.moveCursor(curX * w, curY * h)
+
+        handleGesture(gesture, svc, now)
+    }
+
+    private fun handleGesture(name: String?, svc: GestureAccessibilityService, now: Long) {
+        if (name != currentGesture) {
+            currentGesture = name
+            gestureSince = now
+            lastFired = 0
+            return
+        }
+        val rule = name?.let { rules[it] } ?: return
+        if (now - gestureSince < rule.holdMs) return
+
+        if (lastFired == 0L) {
+            rule.run(svc)
+            lastFired = now
+        } else if (rule.repeatMs != null && now - lastFired >= rule.repeatMs) {
+            rule.run(svc)
+            lastFired = now
+        }
+    }
+
+    private fun isPinching(lm: List<NormalizedLandmark>): Boolean {
+        val handSize = dist(lm[0], lm[9])           // wrist to middle-finger knuckle
+        if (handSize <= 0f) return false
+        return dist(lm[4], lm[8]) / handSize < 0.28f // thumb tip to index tip
+    }
+
+    private fun dist(a: NormalizedLandmark, b: NormalizedLandmark) =
+        hypot(a.x() - b.x(), a.y() - b.y())
+
+    companion object {
+        private const val TAG = "GestureCamera"
+    }
+}
